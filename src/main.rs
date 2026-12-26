@@ -1,3 +1,4 @@
+mod reminders;
 mod tasks;
 mod tui;
 
@@ -15,6 +16,7 @@ Usage:
   taskline [--data FILE]
   taskline [--data FILE] export FILE
   taskline [--data FILE] import FILE
+  taskline [--data FILE] notify
   taskline --help
   taskline --version
 
@@ -63,6 +65,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (added, skipped) = store.import(Path::new(&file))?;
             println!("Imported {added} task(s); skipped {skipped} existing ID(s).");
         }
+        (Some("notify"), None, None) => reminders::notify(&path.map_or_else(data_path, Ok)?)?,
         _ => return Err("invalid arguments; see taskline --help".into()),
     }
     Ok(())

@@ -1,0 +1,7 @@
+[Unit]
+Description=Send Taskline start and due notifications
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/taskline notify
+TimeoutStartSec=45s

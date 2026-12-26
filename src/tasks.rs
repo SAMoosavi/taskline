@@ -301,6 +301,14 @@ fn read(file: File) -> io::Result<Book> {
     Ok(book)
 }
 
+pub fn snapshot(path: &Path) -> io::Result<Vec<Task>> {
+    match File::open(path) {
+        Ok(file) => Ok(read(file)?.tasks),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
 fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -313,7 +321,7 @@ fn write(path: &Path, tasks: &[Task], replace: bool) -> io::Result<()> {
         version: u32,
         tasks: &'a [Task],
     }
-    let bytes = serde_json::to_vec_pretty(&Snapshot {
+    let mut bytes = serde_json::to_vec_pretty(&Snapshot {
         version: VERSION,
         tasks,
     })
@@ -321,9 +329,13 @@ fn write(path: &Path, tasks: &[Task], replace: bool) -> io::Result<()> {
     if bytes.len() + 1 > SIZE_LIMIT {
         return Err(invalid("task file would exceed 32 MiB"));
     }
+    bytes.push(b'\n');
+    write_atomic(path, &bytes, replace)
+}
+
+pub fn write_atomic(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent(path))?;
-    temp.write_all(&bytes)?;
-    temp.write_all(b"\n")?;
+    temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
     if replace {
         temp.persist(path)?;
@@ -357,11 +369,7 @@ impl Store {
             }
             std::fs::TryLockError::Error(error) => error,
         })?;
-        let tasks = match File::open(&path) {
-            Ok(file) => read(file)?.tasks,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
-        };
+        let tasks = snapshot(&path)?;
         Ok(Self {
             path,
             tasks,

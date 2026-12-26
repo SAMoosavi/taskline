@@ -45,3 +45,17 @@ taskline --data ~/restored-tasks.json import ~/taskline-backup.json
 ```
 
 Close the TUI before running import or export on the same task file. Export creates a new file without overwriting an existing one. Import adds tasks by ID and keeps any already in the destination. Import into a new data file to restore a snapshot exactly. The JSON format is Taskline's own backup format.
+
+## Desktop reminders on Linux
+
+Taskline can send a desktop notification when an open task starts and when it is due, even with the TUI closed. This requires `notify-send`, a desktop notification service, and a systemd user session. From the repository:
+
+```sh
+cargo install --path . --locked --root "$HOME/.local"
+install -Dm644 systemd/taskline-reminders.service "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/taskline-reminders.service"
+install -Dm644 systemd/taskline-reminders.timer "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/taskline-reminders.timer"
+systemctl --user daemon-reload
+systemctl --user enable --now taskline-reminders.timer
+```
+
+The timer checks the default task file once per minute. Alerts up to 15 minutes old can still be sent after an interruption. Completed tasks are skipped; a recurring task's new occurrence gets its own alerts. To check a different task file manually, run `taskline --data FILE notify`. Disable automatic reminders with `systemctl --user disable --now taskline-reminders.timer`.

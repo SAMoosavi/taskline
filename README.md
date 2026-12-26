@@ -31,7 +31,7 @@ taskline
 | `i`, `o` | Import or export a JSON file. |
 | `?`, `q` | Show help or quit. |
 
-Use local dates as `YYYY-MM-DD HH:MM`, `YYYY-MM-DD`, `today`, or `tomorrow`. A date without a time starts at `00:00` or ends at `23:59`. Today includes overdue tasks and scheduled work in progress. `*` marks an overdue deadline. Duration is an optional estimate in minutes; without an estimate, Taskline displays the scheduled span when both dates are set.
+Use local dates as `YYYY-MM-DD HH:MM`, `YYYY-MM-DD`, `today`, or `tomorrow`. A date without a time starts at `00:00` or ends at `23:59`. The agenda groups overdue work, today's tasks, upcoming work, and tasks without dates. Wide terminals show a live task preview. Duration is an optional estimate in minutes; without an estimate, Taskline displays the scheduled span when both dates are set.
 
 Repeat rules accept `daily`, `weekly`, `monthly`, `yearly`, or an interval like `2 weeks`. Completing one occurrence advances the schedule by exactly one interval, even if it is overdue. Monthly and yearly repeats fall back to the last day of a shorter month and return to the original day when possible.
 

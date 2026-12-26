@@ -7,7 +7,7 @@ use crossterm::{
         KeyModifiers,
     },
     execute, queue,
-    style::{Attribute, Print, SetAttribute},
+    style::{Attribute, Color, Print, PrintStyledContent, SetAttribute, Stylize, style},
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use std::{
@@ -70,6 +70,45 @@ impl View {
             Self::Upcoming => !task.done && start.is_some_and(|date| date > today),
             Self::Done => task.done,
             Self::All => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Section {
+    Overdue,
+    Today,
+    Upcoming,
+    Earlier,
+    Unscheduled,
+    Completed,
+}
+
+impl Section {
+    fn for_task(task: &Task, now: NaiveDateTime) -> Self {
+        if task.done {
+            Self::Completed
+        } else if task.overdue(now) {
+            Self::Overdue
+        } else if View::Today.includes(task, now) {
+            Self::Today
+        } else if View::Upcoming.includes(task, now) {
+            Self::Upcoming
+        } else if task.start.is_some() {
+            Self::Earlier
+        } else {
+            Self::Unscheduled
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Overdue => "Overdue",
+            Self::Today => "On today's agenda",
+            Self::Upcoming => "Coming up",
+            Self::Earlier => "Past start date",
+            Self::Unscheduled => "Unscheduled",
+            Self::Completed => "Completed",
         }
     }
 }
@@ -287,6 +326,7 @@ struct App {
     screen: Screen,
     view: View,
     cursor: usize,
+    scroll: usize,
     search: String,
     list: String,
     status: String,
@@ -316,8 +356,7 @@ impl App {
             let task = &self.store.tasks()[index];
             let date = task.end.or(task.start);
             (
-                task.done,
-                date.is_none(),
+                Section::for_task(task, now),
                 date,
                 std::cmp::Reverse(task.priority),
                 index,
@@ -523,12 +562,31 @@ impl Area {
         )
     }
 
+    fn focus(&self, out: &mut Stdout, y: u16, text: &str) -> io::Result<()> {
+        let clean = text.replace(char::is_control, " ");
+        let text = clip(&clean, self.width.into());
+        let padding = " ".repeat(usize::from(self.width).saturating_sub(text.width()));
+        if std::env::var_os("NO_COLOR").is_some() {
+            return self.line(out, y, &format!("{text}{padding}"), Attribute::Reverse);
+        }
+        let amber = Color::Rgb {
+            r: 237,
+            g: 184,
+            b: 106,
+        };
+        queue!(
+            out,
+            MoveTo(self.x, y),
+            PrintStyledContent(style(format!("{text}{padding}")).black().on(amber).bold())
+        )
+    }
+
     fn input(&self, out: &mut Stdout, y: u16, label: &str, input: &Input) -> io::Result<()> {
         let capacity = usize::from(self.width.saturating_sub(label.width() as u16 + 1));
         let prefix = input.text[..input.cursor].replace(char::is_control, " ");
         let before = suffix(&prefix, capacity);
         let after = input.text[input.cursor..].replace(char::is_control, " ");
-        self.line(out, y, &format!("{label}{before}{after}"), Attribute::Reset)?;
+        self.focus(out, y, &format!("{label}{before}{after}"))?;
         queue!(
             out,
             MoveTo(self.x + (label.width() + before.width()) as u16, y),
@@ -579,34 +637,34 @@ fn details(task: &Task, now: NaiveDateTime) -> Vec<String> {
             task.start
                 .zip(task.end)
                 .map(|(start, end)| format!("{} min (scheduled)", (end - start).num_minutes()))
-        })
-        .unwrap_or_else(|| "-".into());
+        });
+    let priority = [
+        "No priority",
+        "Low priority",
+        "Medium priority",
+        "High priority",
+    ];
     let mut lines = vec![
         task.title.clone(),
+        format!("{state}  ·  {}", priority[usize::from(task.priority)]),
+        format!("List: {}", task.list_name()),
         String::new(),
-        format!(
-            "{state}  |  {}  |  Priority {}",
-            task.list_name(),
-            task.priority
-        ),
-        format!("Start     {}", date_text(task.start)),
-        format!("End       {}", date_text(task.end)),
-        format!("Duration  {duration}"),
-        format!(
-            "Repeat    {}",
-            task.repeat
-                .map(|repeat| repeat.to_string())
-                .unwrap_or_else(|| "-".into())
-        ),
-        format!(
-            "Tags      {}",
-            if task.tags.is_empty() {
-                "-".into()
-            } else {
-                task.tags.join(", ")
-            }
-        ),
     ];
+    if task.start.is_some() {
+        lines.push(format!("Starts    {}", date_text(task.start)));
+    }
+    if task.end.is_some() {
+        lines.push(format!("Due       {}", date_text(task.end)));
+    }
+    if let Some(duration) = duration {
+        lines.push(format!("Duration  {duration}"));
+    }
+    if let Some(repeat) = task.repeat {
+        lines.push(format!("Repeats   {repeat}"));
+    }
+    if !task.tags.is_empty() {
+        lines.push(format!("Tags      {}", task.tags.join(", ")));
+    }
     if task.last_completed.is_some() {
         lines.push(format!("Last done {}", date_text(task.last_completed)));
     }
@@ -658,31 +716,55 @@ fn show_lines(
 }
 
 fn draw_browse(
-    app: &App,
+    app: &mut App,
     out: &mut Stdout,
-    width: u16,
+    full: &Area,
     height: u16,
     visible: &[usize],
     now: NaiveDateTime,
 ) -> io::Result<()> {
-    let wide = width >= 90;
+    let wide = full.width >= 86 && height >= 14;
     let list = Area {
-        x: 0,
-        width: if wide { width * 3 / 5 } else { width },
-    };
-    let full = Area { x: 0, width };
-    let mut tabs = String::new();
-    for (index, name) in View::NAMES.iter().enumerate() {
-        if index == app.view.index() {
-            tabs.push_str(&format!("[{name}] "));
+        x: full.x,
+        width: if wide {
+            full.width / 2 + full.width / 13
         } else {
-            tabs.push_str(&format!("{name} "));
+            full.width
+        },
+    };
+    if full.width >= 46 {
+        let mut x = full.x;
+        for (index, name) in View::NAMES.iter().enumerate() {
+            let active = index == app.view.index();
+            let label = if active {
+                format!(" {name} ")
+            } else {
+                (*name).into()
+            };
+            let tab = Area {
+                x,
+                width: label.len() as u16,
+            };
+            tab.line(
+                out,
+                1,
+                &label,
+                if active {
+                    Attribute::Reverse
+                } else {
+                    Attribute::Reset
+                },
+            )?;
+            x += tab.width + 2;
         }
+    } else {
+        full.line(
+            out,
+            1,
+            &format!("[{}]  Tab: views", View::NAMES[app.view.index()]),
+            Attribute::Bold,
+        )?;
     }
-    if tabs.width() > width.into() {
-        tabs = format!("[{}]  Tab: views", View::NAMES[app.view.index()]);
-    }
-    full.line(out, 1, &tabs, Attribute::Bold)?;
     let filter = [
         (!app.list.is_empty()).then(|| format!("list: {}", app.list)),
         (!app.search.is_empty()).then(|| format!("search: {}", app.search)),
@@ -690,115 +772,217 @@ fn draw_browse(
     .into_iter()
     .flatten()
     .collect::<Vec<_>>()
-    .join("  |  ");
+    .join("  ·  ");
+    let count = visible.len();
+    let noun = if count == 1 { "task" } else { "tasks" };
     full.line(
         out,
         2,
-        &format!("{} task(s)   {filter}", visible.len()),
+        &format!("{count} {noun}   {filter}"),
         Attribute::Reset,
     )?;
 
-    let rows = height - 6;
-    let offset = app.cursor.saturating_sub(usize::from(rows - 1));
-    for (row, &index) in visible.iter().enumerate().skip(offset).take(rows.into()) {
-        let task = &app.store.tasks()[index];
-        let selected = row == app.cursor;
-        let marker = if selected { ">" } else { " " };
-        let check = if task.done { "[x]" } else { "[ ]" };
-        let priority = match task.priority {
-            3 => "!!!",
-            2 => "!! ",
-            1 => "!  ",
-            _ => "   ",
-        };
-        let deadline = task
-            .end
-            .or(task.start)
-            .map(|value| value.format("%m-%d").to_string())
-            .unwrap_or_else(|| "     ".into());
-        let overdue = if task.overdue(now) { "*" } else { " " };
-        list.line(
-            out,
-            4 + (row - offset) as u16,
-            &format!(
-                "{marker} {check} {priority} {overdue}{deadline}  {}",
-                task.title
-            ),
-            if selected {
-                Attribute::Reverse
-            } else {
-                Attribute::Reset
-            },
-        )?;
+    enum Row {
+        Heading(Section),
+        Task(usize),
     }
-    if visible.is_empty() {
-        list.line(
-            out,
-            4,
-            "No tasks here. Press a to add one.",
-            Attribute::Reset,
-        )?;
+    let rows = usize::from(height - 6);
+    let mut agenda = Vec::new();
+    let mut section = None;
+    let mut selected_row = 0;
+    for (position, &index) in visible.iter().enumerate() {
+        let group = Section::for_task(&app.store.tasks()[index], now);
+        if section != Some(group) {
+            agenda.push(Row::Heading(group));
+            section = Some(group);
+        }
+        if position == app.cursor {
+            selected_row = agenda.len();
+        }
+        agenda.push(Row::Task(index));
     }
-    if wide && let Some(&index) = visible.get(app.cursor) {
-        let detail = Area {
-            x: list.width + 3,
-            width: width - list.width - 3,
-        };
-        detail.line(out, 3, "Selected task  /  Enter to read", Attribute::Bold)?;
-        for (row, line) in details(&app.store.tasks()[index], now)
-            .iter()
-            .take(rows.into())
-            .enumerate()
-        {
-            detail.line(
-                out,
-                4 + row as u16,
-                line,
-                if row == 0 {
-                    Attribute::Bold
+    app.scroll = app.scroll.clamp(
+        selected_row.saturating_sub(rows - 1),
+        selected_row.min(agenda.len().saturating_sub(rows)),
+    );
+    if app.scroll == selected_row
+        && selected_row > 0
+        && matches!(agenda[selected_row - 1], Row::Heading(_))
+    {
+        app.scroll -= 1;
+    }
+    for (position, row) in agenda.iter().enumerate().skip(app.scroll).take(rows) {
+        let y = 4 + (position - app.scroll) as u16;
+        match *row {
+            Row::Heading(group) => {
+                list.line(out, y, &format!("── {}", group.label()), Attribute::Bold)?
+            }
+            Row::Task(index) => {
+                let task = &app.store.tasks()[index];
+                let selected = position == selected_row;
+                let line = agenda_line(task, now, list.width, selected);
+                if selected {
+                    list.focus(out, y, &line)?;
                 } else {
-                    Attribute::Reset
-                },
-            )?;
+                    list.line(out, y, &line, Attribute::Reset)?;
+                }
+            }
         }
     }
-    let shortcuts = if width >= 46 {
-        "a Add  e Edit  Space Done  d Remove  ? Help"
+    if visible.is_empty() {
+        let (heading, tip) = if !app.search.is_empty() || !app.list.is_empty() {
+            ("No matching tasks", "Esc clears your filters.")
+        } else {
+            match app.view {
+                View::Today => ("Nothing on today's agenda", "Press a to plan a task."),
+                View::Upcoming => ("Nothing scheduled ahead", "Press a to schedule a task."),
+                View::Done => ("No completed tasks yet", "Space completes an open task."),
+                _ => ("Your agenda is clear", "Press a to add a task."),
+            }
+        };
+        list.line(out, 4, heading, Attribute::Bold)?;
+        list.line(out, 5, tip, Attribute::Reset)?;
+    }
+    if wide {
+        let divider = Area {
+            x: list.x + list.width + 1,
+            width: 1,
+        };
+        let detail = Area {
+            x: divider.x + 2,
+            width: full.width - list.width - 3,
+        };
+        for y in 4..height - 2 {
+            divider.line(out, y, "│", Attribute::Reset)?;
+        }
+        detail.line(out, 4, "Task preview", Attribute::Bold)?;
+        if let Some(&index) = visible.get(app.cursor) {
+            let lines = details(&app.store.tasks()[index], now);
+            for (row, line) in lines.iter().take(rows - 3).enumerate() {
+                detail.line(
+                    out,
+                    6 + row as u16,
+                    line,
+                    if row == 0 {
+                        Attribute::Bold
+                    } else {
+                        Attribute::Reset
+                    },
+                )?;
+            }
+            detail.line(
+                out,
+                height - 3,
+                "Enter to read   e to edit",
+                Attribute::Reset,
+            )?;
+        } else {
+            detail.line(out, 6, "Select a task to preview it.", Attribute::Reset)?;
+        }
+    }
+    let shortcuts = if full.width >= 65 {
+        "a Add    Enter Open    Space Complete    / Search    ? Help"
     } else {
-        "a Add  e Edit  ? Help"
+        "a Add   Enter Open  ? Help"
     };
     full.line(out, height - 1, shortcuts, Attribute::Bold)
+}
+
+fn agenda_line(task: &Task, now: NaiveDateTime, width: u16, selected: bool) -> String {
+    let marker = if selected { "›" } else { " " };
+    let check = if task.done { "✓" } else { "□" };
+    let prefix = format!("{marker} {check} ");
+    let metadata = task
+        .end
+        .or(task.start)
+        .map(|date| {
+            if date.date() == now.date() {
+                date.format("%H:%M").to_string()
+            } else {
+                date.format("%d %b").to_string()
+            }
+        })
+        .unwrap_or_default();
+    let priority = "!".repeat(usize::from(task.priority));
+    let meta = [priority.as_str(), metadata.as_str()]
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let available = usize::from(width).saturating_sub(prefix.width() + meta.width() + 3);
+    let title = clip(&task.title, available);
+    let title = if title.len() < task.title.len() {
+        format!("{}…", clip(title, available.saturating_sub(1)))
+    } else {
+        title.to_owned()
+    };
+    let gap = usize::from(width).saturating_sub(prefix.width() + title.width() + meta.width() + 1);
+    format!("{prefix}{title}{}{meta} ", " ".repeat(gap))
 }
 
 fn draw(app: &mut App, out: &mut Stdout, visible: &[usize], now: NaiveDateTime) -> io::Result<()> {
     let (width, height) = terminal::size()?;
     queue!(out, Hide, Clear(ClearType::All))?;
-    let area = Area { x: 0, width };
     if width < 28 || height < 8 {
-        area.line(out, 0, "Resize to at least 28x8.", Attribute::Bold)?;
+        Area { x: 0, width }.line(out, 0, "Resize to at least 28x8.", Attribute::Bold)?;
         return out.flush();
     }
-    let heading = match &app.screen {
-        Screen::Browse => format!("TASKLINE  /  {}", now.format("%a %d %b %Y")),
-        Screen::Edit(editor) => if editor.original.is_some() {
-            "TASKLINE  /  Edit task"
-        } else {
-            "TASKLINE  /  Add task"
-        }
-        .into(),
-        Screen::Prompt(prompt, _) => format!("TASKLINE  /  {}", prompt.label()),
-        Screen::Remove(_) => "TASKLINE  /  Remove task".into(),
-        Screen::Help(_) => "TASKLINE  /  Keyboard shortcuts".into(),
-        Screen::Detail(_, _) => "TASKLINE  /  Task details".into(),
+    let margin = if width >= 46 { 2 } else { 1 };
+    let area = Area {
+        x: margin,
+        width: width - 2 * margin,
     };
-    area.line(out, 0, &heading, Attribute::Bold)?;
-    area.line(out, height - 2, &app.status, Attribute::Reset)?;
+    let heading = match &app.screen {
+        Screen::Browse => "Taskline",
+        Screen::Edit(editor) => {
+            if editor.original.is_some() {
+                "Edit task"
+            } else {
+                "Add task"
+            }
+        }
+        Screen::Prompt(prompt, _) => prompt.label(),
+        Screen::Remove(_) => "Remove task",
+        Screen::Help(_) => "Keyboard shortcuts",
+        Screen::Detail(_, _) => "Task details",
+    };
+    area.line(out, 0, heading, Attribute::Bold)?;
+    if matches!(app.screen, Screen::Browse) {
+        let date = now.format("%a %d %b").to_string();
+        let date_width = date.len() as u16;
+        Area {
+            x: area.x + area.width - date_width,
+            width: date_width,
+        }
+        .line(out, 0, &date, Attribute::Reset)?;
+    }
+    area.line(
+        out,
+        height - 2,
+        &app.status,
+        if app.status.starts_with("Error:") {
+            Attribute::Bold
+        } else {
+            Attribute::Reset
+        },
+    )?;
     match &app.screen {
-        Screen::Browse => draw_browse(app, out, width, height, visible, now)?,
+        Screen::Browse => draw_browse(app, out, &area, height, visible, now)?,
         Screen::Edit(editor) => {
             let count = usize::from(height - 6);
             let offset = editor.focus.saturating_sub(count - 1);
             let y = 2 + (editor.focus - offset) as u16;
+            let group = match editor.focus {
+                0..=1 => "Task",
+                2..=4 => "Organization",
+                _ => "Schedule",
+            };
+            area.line(
+                out,
+                1,
+                &format!("{group}  ·  {}/{}", editor.focus + 1, FIELDS.len()),
+                Attribute::Reset,
+            )?;
             area.line(out, height - 4, FIELDS[editor.focus].1, Attribute::Reset)?;
             area.line(
                 out,
@@ -819,13 +1003,13 @@ fn draw(app: &mut App, out: &mut Stdout, visible: &[usize], now: NaiveDateTime) 
             area.input(
                 out,
                 y,
-                &format!("> {:<9} ", FIELDS[editor.focus].0),
+                &format!("› {:<9} ", FIELDS[editor.focus].0),
                 &editor.inputs[editor.focus],
             )?;
         }
         Screen::Prompt(_, input) => {
             area.line(out, height - 1, "Enter Apply  Esc Cancel", Attribute::Bold)?;
-            area.input(out, 2, "> ", input)?;
+            area.input(out, 2, "› ", input)?;
         }
         Screen::Remove(id) => {
             if let Some(task) = app.get(*id) {
@@ -878,6 +1062,7 @@ pub fn run(store: Store) -> io::Result<()> {
         screen: Screen::Browse,
         view: View::Open,
         cursor: 0,
+        scroll: 0,
         search: String::new(),
         list: String::new(),
         status: String::new(),
@@ -903,5 +1088,38 @@ pub fn run(store: Store) -> io::Result<()> {
             },
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agenda_groups_tasks_by_status_before_dates() {
+        let now = parse_date("2026-12-26 12:00", false).unwrap().unwrap();
+        let mut task = Task::new("Review plans".into());
+        assert!(Section::for_task(&task, now) == Section::Unscheduled);
+        task.end = parse_date("2026-12-27", true).unwrap();
+        assert!(Section::for_task(&task, now) == Section::Upcoming);
+        task.start = parse_date("2026-12-26", false).unwrap();
+        assert!(Section::for_task(&task, now) == Section::Today);
+        task.end = parse_date("2026-12-26 09:00", true).unwrap();
+        assert!(Section::for_task(&task, now) == Section::Overdue);
+        task.done = true;
+        assert!(Section::for_task(&task, now) == Section::Completed);
+    }
+
+    #[test]
+    fn compact_agenda_keeps_metadata_visible_with_a_long_title() {
+        let now = parse_date("2026-12-26 12:00", false).unwrap().unwrap();
+        let mut task = Task::new("整理 upcoming work and notes".into());
+        task.priority = 3;
+        task.end = parse_date("2026-12-27", true).unwrap();
+        let line = agenda_line(&task, now, 26, true);
+        assert_eq!(line.width(), 26);
+        assert!(line.starts_with("› □ 整理"));
+        assert!(line.contains('…'));
+        assert!(line.ends_with("!!! 27 Dec "));
     }
 }
